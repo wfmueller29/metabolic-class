@@ -32,7 +32,6 @@ for (yaml in yaml_files) {
 # Validate  -------------------------------------------------------------------
 yaml_files <- c(
   "inputs/validate/slam_c1-c10_x_slam_c16-c18.yaml",
-  "inputs/validate/slam_c1-c10_x_slam_c16-c18_het3_bw.yaml",
   "inputs/validate/slam_c1-c10_x_slam_c16-c18_landmark45.yaml",
   "inputs/validate/slam_c1-c10_x_slam_c16-c18_landmark.yaml "
 )
