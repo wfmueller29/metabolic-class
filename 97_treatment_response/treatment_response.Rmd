@@ -309,8 +309,10 @@ hrs_table <- lapply(
     # which left downstream unable to apply its own significance thresholds
     # (SLAM bakes in p<0.005 for "**", not the conventional 0.01).
     # `final` stays first so anything indexing column 1 is unaffected.
-    keep <- intersect(c("final", "value", "lower", "upper", "pval"),
-                      colnames(table$hr_table))
+    keep <- intersect(
+      c("final", "value", "lower", "upper", "pval"),
+      colnames(table$hr_table)
+    )
     table <- table$hr_table[, keep, drop = FALSE]
     table
   }
@@ -635,8 +637,10 @@ hrs_table <- lapply(
     # which left downstream unable to apply its own significance thresholds
     # (SLAM bakes in p<0.005 for "**", not the conventional 0.01).
     # `final` stays first so anything indexing column 1 is unaffected.
-    keep <- intersect(c("final", "value", "lower", "upper", "pval"),
-                      colnames(table$hr_table))
+    keep <- intersect(
+      c("final", "value", "lower", "upper", "pval"),
+      colnames(table$hr_table)
+    )
     table <- table$hr_table[, keep, drop = FALSE]
     table
   }
@@ -662,6 +666,129 @@ save(hrs_table, file = file.path(output_path, "hr_table_nonresponder.RDATA"))
 for (table in hrs_table) {
   print(kableExtra::kable(table))
 }
+```
+
+### Rapamycin response Cox Model
+
+```{r cox hazards with all mice nonresponder}
+cox_all <- coxph(
+  Surv(le_wk, dead_censor) ~ nonresponder * tx + factor(sex) + factor(site),
+  data = predicted
+)
+
+summary(cox_all)
+
+terms <- c("txrapa", "nonresponder:txrapa")
+
+log_hr <- sum(coef(cox_all)[terms])
+se <- sqrt(sum(vcov(cox_all)[terms, terms]))
+
+cat("### Calculated HR for rapa within Class 1 and 3")
+print(data.frame(
+  HR = exp(log_hr),
+  Lower_95 = exp(log_hr - 1.96 * se),
+  Upper_95 = exp(log_hr + 1.96 * se),
+  P = 2 * pnorm(-abs(log_hr / se))
+))
+
+# Extract model results --------------------------------------------------------
+
+cox_table_all <- broom::tidy(
+  cox_all,
+  exponentiate = TRUE,
+  conf.int = TRUE
+)
+
+# Helper functions -------------------------------------------------------------
+
+fmt_num <- function(x, digits = 2) {
+  formatC(as.numeric(x), format = "f", digits = digits)
+}
+
+fmt_p <- function(p) {
+  ifelse(
+    is.na(p),
+    "",
+    ifelse(p < 0.001, "<0.001", formatC(p, format = "f", digits = 3))
+  )
+}
+
+# Map labels by coefficient name -----------------------------------------------
+
+variable_labels <- c(
+  "nonresponder" = "Nonresponder (among controls)",
+  "txrapa" = "Rapamycin (among responders)",
+  "factor(sex)M" = "Male sex",
+  "factor(site)UM" = "Site: UM",
+  "factor(site)UT" = "Site: UT",
+  "nonresponder:txrapa" = "Nonresponder × rapamycin"
+)
+
+labels <- unname(variable_labels[cox_table_all$term])
+
+# Preserve any terms not included in the label mapping
+labels[is.na(labels)] <- cox_table_all$term[is.na(labels)]
+
+# Clean Cox table --------------------------------------------------------------
+
+cox_table_all_clean <- data.frame(
+  Variable = labels,
+  HR = fmt_num(cox_table_all$estimate),
+  `95% CI` = paste0(
+    fmt_num(cox_table_all$conf.low),
+    "–",
+    fmt_num(cox_table_all$conf.high)
+  ),
+  `p-value` = fmt_p(cox_table_all$p.value),
+  check.names = FALSE
+)
+
+# Flextable --------------------------------------------------------------------
+
+ft_all <- flextable::flextable(cox_table_all_clean)
+
+ft_all <- flextable::theme_booktabs(ft_all)
+ft_all <- flextable::autofit(ft_all)
+
+ft_all <- flextable::align(
+  ft_all,
+  align = "center", part = "all"
+)
+ft_all <- flextable::align(
+  ft_all,
+  j = "Variable", align = "left", part = "all"
+)
+
+ft_all <- flextable::bold(ft_all, part = "header")
+ft_all <- flextable::fontsize(ft_all, size = 10, part = "all")
+
+ft_all <- flextable::add_header_lines(
+  ft_all,
+  values = "Nonresponder Status, Rapamycin Treatment, and Survival"
+)
+
+ft_all <- flextable::add_footer_lines(
+  ft_all,
+  values = paste0(
+    "Cox proportional hazards model including control and rapamycin-treated animals, ",
+    "adjusted for sex and site. ",
+    "The nonresponder HR compares nonresponders with responders among controls; ",
+    "the rapamycin HR compares rapamycin with control among responders. ",
+    "The interaction HR is the ratio of treatment HRs in nonresponders versus responders. ",
+    "n = ", cox_all$n, "; events = ", cox_all$nevent, "."
+  )
+)
+
+ft_all <- flextable::align(
+  ft_all,
+  i = 1, align = "center", part = "header"
+)
+ft_all <- flextable::bold(
+  ft_all,
+  i = 1, part = "header"
+)
+
+ft_all
 ```
 
 ### Rapamycin response Cox model (Control Mice Excluded)
@@ -876,8 +1003,12 @@ fmt_p <- function(p) {
 # it has not actually reached; short of all/none it is reported as a bound.
 fmt_pct <- function(x) {
   p <- 100 * x
-  if (x < 1 && round(p) >= 100) return("> 99%")
-  if (x > 0 && round(p) <= 0)   return("< 1%")
+  if (x < 1 && round(p) >= 100) {
+    return("> 99%")
+  }
+  if (x > 0 && round(p) <= 0) {
+    return("< 1%")
+  }
   paste0(round(p), "%")
 }
 
