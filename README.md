@@ -1,459 +1,258 @@
-# metabolic-class
-A generalized _Latent Class Mixed Model (LCMM)_ and _Cox Proportional Hazard Model_ pipeline for large longitudinal datasets, like those of _Study of Longitudinal Aging in Mice (SLAM)_. This is a rewrite of [traj_models](https://github.com/wfmueller29/traj_models)
+# Metabolic trajectories and survival in mice
 
-## Installation
+`metabolic-class` is an R pipeline for identifying distinct patterns of metabolic change across the lifespan and testing how those patterns relate to survival. The study analyses use body weight, fat mass, and fasting blood glucose from the Study of Longitudinal Aging in Mice (SLAM), with complementary body-weight analyses in the National Institute on Aging Interventions Testing Program (ITP).
 
-To install this end-to-end modelling pipeline in your current working directory, run the following command your terminal: 
+The workflow fits trait-specific latent class mixed models (LCMMs), estimates each animal's posterior probability of class membership, and relates class membership or probabilities to survival using Kaplan–Meier summaries and Cox proportional hazards models. SLAM cohorts 1–10 provide the development data. Cohorts 16–18 support external validation, including analyses that restrict the measurements available for class assignment to early-life windows. The ITP workflow applies models fitted in control mice to intervention cohorts and supports downstream treatment-response analyses.
 
-```bash
-git clone https://github.com/wfmueller29/metabolic-class
-```
-## Dependencies 
+[Set up](#set-up) · [Reproduce the study](#reproduce-the-study) · [Use your own data](#use-your-own-data) · [Find outputs](#find-outputs)
 
-R package versions are pinned with [renv](https://rstudio.github.io/renv/) so that you get the same versions the analysis was run with. The project `.Rprofile` activates renv automatically whenever you start R in the `metabolic-class` directory, so you only need to restore the library once. Navigate to the `metabolic-class` directory, start R, and run:
+## Set up
 
-```r
-renv::restore()
-```
+Install Git, **R 4.4.2** (the version in [`renv.lock`](renv.lock)), and Pandoc for R Markdown reporting. From a terminal:
 
-
-This installs every package at the version recorded in `renv.lock`, including the in-house dependencies listed below (installed from GitHub at pinned commits):
-
-* [Callframe Package](https://github.com/wfmueller29/callframe)
-* [Helphlme Package](https://github.com/wfmueller29/helphlme)
-* [SLAM Package](https://github.com/wfmueller29/SLAM)
-* [Consoler Package](https://github.com/wfmueller29/consoler)
-
-`renv.lock` also records the R version the analysis was run under. Running a different version of R will pull different builds of the base/recommended packages (`Matrix`, `MASS`, `nlme`, etc.), which can affect model fitting — so match the recorded R version if you are trying to reproduce the published results exactly.
-
-### Computing environment (important for exact reproduction)
-
-renv pins R *packages*. It cannot pin R itself, your CPU architecture, or the BLAS/LAPACK
-libraries R links against — and the LCMM fits in this pipeline are sensitive to all three.
-Class assignments can shift, and marginally positive-definite covariance matrices can fail
-`chol()` outright, purely from a different numerical stack.
-
-The reference environment is:
-
-| | |
-|---|---|
-| R version | as recorded in `renv.lock` (`renv::lockfile_read("renv.lock")$R$Version`) |
-| build | official CRAN R for macOS (Apple Silicon / arm64) |
-| BLAS / LAPACK | R's bundled reference `libRblas` / `libRlapack` (single-threaded) |
-
-Check what you are running with:
-
-```r
-c(R.version.string, R.version$platform, sessionInfo()[c("BLAS","LAPACK")])
+```sh
+git clone https://github.com/wfmueller29/metabolic-class.git
+cd metabolic-class
+Rscript -e 'renv::restore()'
+Rscript -e 'renv::status(); print(rmarkdown::pandoc_available())'
 ```
 
-The BLAS matters most. A **multi-threaded** BLAS (e.g. a pthreads OpenBLAS build, which
-Homebrew's R links by default) computes sums in whatever order threads finish, so results can
-vary *run to run on the same machine*. If you cannot use the reference BLAS, at minimum force
-single-threaded math before running the pipeline:
+The project [`.Rprofile`](.Rprofile) activates `renv` when R starts from the repository root. The lockfile records package versions and GitHub revisions for project dependencies, including [callframe](https://github.com/wfmueller29/callframe), [helphlme](https://github.com/wfmueller29/helphlme), [SLAM](https://github.com/wfmueller29/SLAM), and [consoler](https://github.com/wfmueller29/consoler). [`installer.R`](installer.R) installs unpinned packages.
 
-```bash
-export OPENBLAS_NUM_THREADS=1
+### Match the numerical environment
+
+For comparison with the reference analyses, use the official CRAN build of R for macOS on Apple Silicon (`arm64`) with R's bundled reference BLAS and LAPACK (`libRblas` and `libRlapack`). The lockfile captures R and package versions. Record the platform and numerical libraries separately because differences in those libraries can change model convergence, covariance factorization, or class assignment.
+
+```sh
+Rscript -e 'print(R.version[c("version.string", "platform")]); print(sessionInfo()[c("BLAS", "LAPACK")])'
 ```
 
-The project `.Rprofile` prints a notice at startup if your R version or BLAS differs from the
-reference, so a mismatched environment is visible rather than silent.
+If your R build uses OpenBLAS, set `OPENBLAS_NUM_THREADS=1` before starting R to limit BLAS to one thread. This is separate from the workers controlled by `plan` and `ncpus` in the YAML. Several supplied configurations use `multicore`. For a local test run or on a platform without forked workers, use `plan: sequential`, `ncpus: 1`, and a new `out_tag`. Reproduction across numerical environments can still differ.
 
-#### Building source packages on Apple Silicon
+On Apple Silicon, if `gdtools` fails to build or load with an error such as `_FT_Done_Face`, check that `pkg-config` resolves Cairo, Fontconfig, and FreeType for arm64. For the [CRAN macOS toolchain](https://mac.r-project.org/), the expected library prefix is `/opt/R/arm64`. Check it with `pkg-config --variable=prefix cairo`. If you installed the CRAN arm64 libraries there, run the restore with `PKG_CONFIG_PATH=/opt/R/arm64/lib/pkgconfig`.
 
-Most packages install as prebuilt binaries, but a few pinned versions have no arm64 binary
-(notably `gdtools` and `flextable`) and must compile from source. They need `cairo`,
-`fontconfig` and `freetype` — and these must be **arm64** libraries. If your Homebrew is the
-Intel one under `/usr/local`, `pkg-config` will hand the arm64 compiler x86_64 libraries, the
-linker will silently drop them, and the build fails with:
+## Reproduce the study
 
-```
-symbol not found in flat namespace '_FT_Done_Face'
-```
+### 1. Stage the inputs
 
-Fix by installing CRAN's prebuilt arm64 libraries into `/opt/R/arm64` (where R already looks):
+The public checkout contains analysis code and configurations. Obtain the study inputs and static figure assets from the project team before running the study workflow. Paths below are relative to the repository root and filenames are case-sensitive.
 
-```bash
-BASE=https://mac.r-project.org/bin/darwin20/arm64
-for l in cairo-1.17.6 fontconfig-2.14.2 freetype-2.13.2 pixman-0.42.2 \
-         libpng-1.6.44 expat-2.6.4 gettext-0.22.5; do
-  curl -O "$BASE/${l}-darwin.20-arm64.tar.xz"
-  sudo tar -xJf "${l}-darwin.20-arm64.tar.xz" -C /
-done
-export PKG_CONFIG_PATH=/opt/R/arm64/lib/pkgconfig
-```
+| Input | Destination | Required files |
+| --- | --- | --- |
+| SLAM cohorts 1–10 | `00a_clean_slam_c1-c10/data/` and `00a_clean_slam_c1-c10_landmark/data/` | `census.csv`, `BW_Temp_FC_All_2021-12-23.csv`, `gluc_lact_2021-12-01.csv`, `nmr_compiled_2021-11-10.csv`, `survival_2021-12-17.csv` |
+| SLAM cohorts 16–18 | `00a_clean_slam_c16-c18/data/`, `00a_clean_slam_c16-c18_landmark/data/`, and `00a_clean_slam_c16-c18_landmark45/data/` | `Body-weight_2025-02-14.xlsx`, `Glucose_2025-02-14.xlsx`, `NMR-fat_2025-02-14.xlsx`, `Survival_2025-02-14.csv` |
+| ITP intervention data | `00a_itp2/data/` | Eight CSVs. The `itp_bw_` and `itp_surv_` prefixes each take the suffixes `17aE2_16m.csv`, `17aE2_20m.csv`, `controls.csv`, and `rapa.csv`. |
+| Genotyped ITP | `00a_clean_itp_geno/data/` | `itp_genotyped_bw_og.csv`, `Mortality_Class_Predictions_RW_JP_fixed(84).xlsx` (sheets 5 and 6), `main_cat_surv.csv` |
+| SLAM healthcard | `95_healthcard_cod/data/` | `SLAM Healthcard reconciled.xlsx` (sheet `Healthcard`) |
+| ITP genotype map | `98_itp_genotype/` | `um-het3-rqtl.csvr` |
+| Static figure panels | `figures/images/` | Hand-made images referenced in [`figure_spec.R`](figures/figure_spec.R) |
 
-Verify with `pkg-config --variable=prefix cairo` — it should print `/opt/R/arm64`, not a
-Homebrew path. Any other source package needing system libraries can be fixed the same way
-using the matching tarball from that CRAN directory.
+For the SLAM rows, place the same named source files in each listed destination. [`preprocess.R`](preprocess.R) builds the derived longitudinal and survival datasets from those source files and the ITP inputs. The healthcard workbook and genotype map are read later by their respective downstream analyses.
 
-#### Recording what a run used
+### 2. Reproduce the analyses
 
-`reproduce.R` times every step as it goes (appending to `run_records/run_log.csv`) and finishes
-by running `session_info.R`, which writes a **pair of records** into `run_records/`:
+After restoring the R environment and staging the study inputs, run this command from the repository root:
 
-```
-run_records/2026-07-20_2215_Josh-Preston_session_info.txt
-run_records/2026-07-20_2215_Josh-Preston_run_timing.txt
+```sh
+Rscript reproduce.R
 ```
 
-* **`*_session_info.txt`** — the environment: git commit, R version **and architecture**,
-  BLAS/LAPACK and thread settings, renv sync state, key package versions, and the in-house
-  packages with their exact commit SHAs.
-* **`*_run_timing.txt`** — the execution: run start/end, wall clock, and per-step duration and
-  status for every training config, render, and analysis.
+[`reproduce.R`](reproduce.R) runs preprocessing, the configured SLAM and ITP training jobs, three external SLAM validations (the main held-out analysis and the 45- and 60-week landmark analyses), ITP class prediction, and the downstream analyses listed in the script. It finishes by rendering the publication figures and figure deck. Candidate fitting can be compute-intensive.
 
-Records are **stamped with the run's start time and the git author**, so they accumulate rather
-than overwrite: multiple people running on different machines each leave their own record, runs
-can be compared against one another, and nobody's record collides with anybody else's. **Commit
-these alongside any results you report** — since renv cannot pin the numerical stack, they are
-what lets a result be traced back to the environment that produced it.
+### 3. Check the figure deck
 
-You can regenerate the pair at any time (e.g. after a run that failed partway — `log/run_log.csv`
-is written incrementally and survives) with:
+Inspect `figures/final_figure_deck.html` and `figures/output/panel_index.csv` for missing panels. The deck can render with missing assets. To rebuild the panels and deck from existing analysis outputs, run `Rscript render_figures.R`.
 
-```bash
+### 4. Record the environment
+
+```sh
 Rscript session_info.R
 ```
 
-> The older `installer.R` script installs these same packages at their *latest* versions rather than the pinned ones. Prefer `renv::restore()`; use `installer.R` only if you deliberately want an unpinned environment.
+[`session_info.R`](session_info.R) writes a timestamped environment record in `run_records/`. It records the Git revision, R version and architecture, BLAS/LAPACK, and key package versions. It summarizes timings when a `run_records/run_log.csv` already exists. The current study driver has no step-timing instrumentation, so capture wall-clock time separately if needed.
 
-### Data files that must be added by hand
+## Use your own data
 
-`reproduce.R` regenerates everything downstream of the pipeline from pipeline outputs, with two exceptions. These two files are not tracked in the repo and have to be copied in before a full run:
+Run commands from the repository root and use the checked-in YAML files as templates. A YAML file passed as a command-line argument is resolved from the repository root when you run from there. The relative data paths and model-manifest paths **inside** the checked-in configurations are written from the perspective of `01_prep_model_data/`. Absolute data paths are also useful when developing a configuration.
 
-| File | Goes in | Needed by |
+| Goal | Entry point | Starting configuration |
 | --- | --- | --- |
-| `SLAM Healthcard reconciled.xlsx` | `95_healthcard_cod/data/` | `95_healthcard_cod` |
-| `um-het3-rqtl.csvr` | `98_itp_genotype/` | `98_itp_genotype` |
+| Fit candidate LCMMs, select models, and generate training reports | [`train.R`](train.R) | [SLAM multi-trait training](inputs/train/slam_c1-c10_age_all_bwfatgluc.yaml) or [ITP body-weight training](inputs/train/itp_c10c11c13c16_age_controls_bw.yaml) |
+| Apply an existing fit to an external cohort and generate validation reports | [`validate.R`](validate.R) | [SLAM external validation](inputs/validate/slam_c1-c10_x_slam_c16-c18.yaml) |
+| Apply an existing fit and generate class assignments and posterior probabilities | [`predict.R`](predict.R) | [ITP control-to-treatment prediction](inputs/predict/itp_controls_p_treatment.yaml) |
 
-Both analyses stop immediately with an explicit message if their file is absent, so a run will not get halfway through and then produce quietly wrong output.
-
-Everything else these analyses need — including the healthcard's class census and its `cod`/`tod` columns — is read from pipeline outputs and the raw SLAM data the pipeline already uses. Nothing downstream reads a frozen copy of a previous run, so the figures always reflect the run that just happened.
-
-## Overview
-
-This pipeline uses file in, file out structure with yaml files, with the only two files the user is required to make is the `train_config.yaml` and the `validate_config.yaml` 
-
-### Training
-<img width="1159" alt="image" src="https://github.com/user-attachments/assets/3864b34f-2f41-433e-839b-2cdfeb8ad11d" />
-
-### Validation
-<img width="1163" alt="image" src="https://github.com/user-attachments/assets/fb23c660-1324-4dd0-9589-9dcb46425d8f" />
-
-## How to use
-
-### Training
-If you have your own longitudinal dataset that you would like to use to train, navigate to the `metabolic-class` directory and run this command in your terminal.
-
-```bash
-Rscript train.R <train_config.yaml>
+```sh
+Rscript train.R my_train.yaml
+Rscript validate.R my_validate.yaml
+Rscript predict.R my_predict.yaml
 ```
 
-The tedious part is creating the `train_config.yaml` file (See below)
+Start with one row per subject and measurement time in each longitudinal CSV. Use a shared subject identifier across longitudinal and survival tables, with one record per subject in the survival table. Confirm age units, follow-up times, event and censoring codes, and covariate coding before fitting or validating models. Check that the external data supply the age terms and covariates expected by the trained fit.
 
-### Validate
-If you have longitudinal data you would like test against a previously trained model, navigate to the `metabolic-class` directory and run this command in your terminal. 
-```bash
-Rscript validate.R <validate_config.yaml>
-```
+### YAML field reference
 
-The tedious part is creating the `validate_config.yaml` file (See below)
+Use spaces for indentation and quote R formulas, hex colors, and interval strings. The examples below use the column names from the SLAM configurations. Copy a complete configuration from [`inputs/train/`](inputs/train), [`inputs/validate/`](inputs/validate), or [`inputs/predict/`](inputs/predict) before replacing its paths and column names.
 
-## Config Files
-Yaml files are required and must follow the provided format. The easiest case would be to copy this example then change as necessary. Think of the yaml files as all the inputs to a function, and the R files as the functions themselves. The function argument names are provided on the left (i.e. "out_tag"), and the acutal arguemnt (i.e. "all") is provided on the right. This file will be read into R as a specifically structured list, so proper indentation is critical.
+#### Run settings and saved models
 
-### Parameters
+| Field | Value and effect |
+| --- | --- |
+| `out_tag` | String used to name stage manifests and output directories, such as `slam_bw_trial`. Choose a unique tag for each experiment. |
+| `tag_time` | Boolean. Keep `FALSE` with the top-level scripts, which look up downstream manifests by `out_tag`. |
+| `plan`, `ncpus` | Parallel strategy and worker count. Use `plan: sequential` and `ncpus: 1` for a serial run. A study config may specify `plan: multicore` with multiple workers on a platform that supports forked processes. |
+| `sample_n` | `FALSE` uses all eligible subjects. A positive integer requests a shared subject subsample across outcomes during fitting. |
+| `center`, `scale` | Booleans that control centering and standardization of model age terms. The example study settings are `center: TRUE` and `scale: FALSE`. Prediction windows use the original age scale. |
+| `complete_ng` | `NULL` lets model selection choose the class count. To constrain it, give one count per outcome in `datasets` order, such as `[3, 3, 2]`. |
+| `train_ng` | `NULL`, one class count per outcome, or `"complete_ng"` to reuse the counts selected on the complete dataset. Requested counts still have to meet the model-selection criteria and fall within the candidate grid. |
+| `external_validate` | `FALSE` for fitting or prediction. For validation, point it to the trained run's stage 06 YAML, such as `"../06_create_figures/output/slam_c1-c10_age_all_bwfatgluc.yaml"`. |
 
-#### `out_tag`
+For a prediction YAML, set `predict` to the trained run’s stage 06 YAML and `external_validate: FALSE`. Keep the training configuration and artifacts referenced by the manifest available.
 
-A character string that specifies the name of the output directories created by the pipeline.
+#### Class labels and palettes
 
-#### `plan`
+`custom_palette` and `custom_palette_train` control palettes for the complete-data and training-subset fits. Start with both set to `FALSE`. For custom palettes, pair `palette_colors` with `legend_labels`, and `palette_colors_train` with `legend_labels_train`. Keep the entries in fitted class order and quote colors such as `"#DF536B"`. Compare fitted trajectories before carrying class labels across fits.
 
-A character string that specifies the strategy to be used for parellel computing. This string is passed to the argument `strategy` of the [plan](https://future.futureverse.org/reference/plan.html#built-in-evaluation-strategies) function from the [future](https://cran.r-project.org/web/packages/future/index.html) R package. To not use paraellel computing, the plan should be "sequential". If parellel computing is desired, it is recommended to read documentation of the [plan](https://future.futureverse.org/reference/plan.html#built-in-evaluation-strategies) function as the stategy for parellel computing varies depending on operating system etc. NOTE: the "cluster" strategy may not be supported. 
+#### Survival dataset
 
-The steps of the pipeline eligible for parellel computing are: 
-1. Running all candidate models
-2. Boostrapping confidence intervals for F1 accuracy estimates
+| Field | Value and effect |
+| --- | --- |
+| `survival_dataset.path` | CSV containing one record per subject. Keep this mapping for prediction too, since stage 04 uses the survival file to build the census. |
+| `survival_dataset.id` | Identifier column used in the survival file, such as `"idno"`. |
+| `survival_dataset.age_death` | Age at death or censoring, such as `"le_wk"`. Use the same units as the first age column. Training and validation preparation require measurements to precede this age. |
+| `survival_dataset.event` | Event indicator column, such as `"dead_censor"`. Use 1 for death and 0 for right censoring. |
 
-#### `ncpus`
-
-A numeric value indicating the number of cpus to be used if parellel computing is desired and specfied using the `plan` parameter.
-
-#### `sample_n`
-
-A numeric value indicating the number of subjects to sample of the study population for the run. `FALSE` if no sample is desired. This sampling is useful for saving time and computational resources when doing test runs of the pipeline. 
-
-#### `center`
-
-A boolean variable that specifies if the age variables should be centered around their mean. 
-
-#### `scale`
-
-A boolean variable that specifies if the age variables should be scaled to standard deviations. 
-
-#### `complete_ng`
-
-A variable that can be used to prespecify the number of classes for models in the complete dataset. `NULL` if no prespecification is desired. A numeric vector where each entry corresponds with the desired number of classes for each outcome dataset entered in the pipeline. 
-
-#### `train_ng`
-
-A variable that can be used to prespecify the number of classes for models in the training dataset. `NULL` if no prespecification is desired. Or, a numeric vector where each entry corresponds with the desired number of classes for each outcome dataset entered in the pipeline. Or, "complete_ng" if the number of classes for the training dataset should be determined by the number of classes for the complete dataset. 
-
-#### `external_validate`
-
-`FALSE` if no external validation is desired. If external validation is desired this should be a realtive path specified like this: `../06_create_figures/output/<run>.yaml` to training `<run>` you are trying to validate. 
-
-#### `custom_palette`
-
-A bool specifying if a custom palette should be applied. When first running the pipeline, it is recommended that this be `FALSE`, to avoid mismatching the number of classes in the palette with the actual number of classes produced from the pipeline.
-
-#### `palette_colors`
-
-A list of character strings of hexadecimal (hex) colors ordered to match the class names in `legend_labels`.
-
-#### `legend_labels`
-
-A list of character strings providing the legned labels for the various classes.
-
-#### `custom_palette_train` `palette_colors_train` `legend_labels_train`
-
-The same as above but for the training set.
-
-#### `survival_dataset`
-
-* `path` - Absolute or relative path to the CSV that contains the variables `id`, `age_death`, and `event`
-* `id` - A character string specifying the column name of the subject identifier.
-* `age_death` - A character string specifiying the column name that contains that age of death of the subject.
-* `event` - A character string specifiying the column name that contains whether or not the event occurred. Did the subject die or was lost to follow-up and should be censored? 
-
-#### `individual_cox`
-
-A list of character strings representing three one-side formula for a cox model. For example, `["~ Class", "~ Class + X", "~ Class + X * Y"]`, where X and Y are covariates that we want to control for when determining the relationship between Class and mortality. 
-
-#### `combined_cox`
-
-* `forms` - A list of three strings representing one sided formulas for the combined cox model. The strings `"<probs+>"` and `"<probs*>"` will expand to the posterior probabilities of all classes included additively and multiplicatively, respectively. The strings `"<class+>"` and `"<class*>"` will expand discrete class membership additively and multiplicatively, respectively. For example, `["~ <class+>", "~ <probs+> + frailty(idno)", "~ <probs+>"]` would be three possible formula.
-* `tts` - A list of three strings representing time transformation to variables in `forms` that have a `tt()` function. For example, if the formula `"~ <probs+> + bw + gluc + fat + tt(bw) + tt(gluc) + tt(fat) + sex + strata(strain)"` was provided in `forms`, the corresponding tts entry would included a list of three functions, one for each of the variables specified by the `tt` function. The complete example is shown below. `NULL` if no time transformation is desired.
+Add this block at the top level of the YAML, alongside `meta_dataset` and `datasets`. This example uses the SLAM cohorts 1–10 survival CSV generated by preprocessing. For external validation, use the survival CSV for the validation cohort.
 
 ```yaml
-forms:
-  - "~ <class+> + sex + strata(strain)"
-  - "~ <probs+> + sex + strata(strain)"
-  - "~ <probs+> + bw + gluc + fat + tt(bw) + tt(gluc) + tt(fat) + sex + strata(strain)"
-tts:
-  - NULL
-  - NULL
-  - ["function(x, t, ...) x * log(t + 20) + x * log(t * t + 20)",
-     "function(x, t, ...) x * log(t + 20) + x * log(t * t + 20)",
-     "function(x, t, ...) x * log(t + 20) + x * log(t * t + 20)"]
-
+survival_dataset:
+  path: "../00c_survival_data/output/slam_c1-c10/data/main_cat_surv.csv"
+  id: "idno"
+  age_death: "le_wk"
+  event: "dead_censor"
 ```
 
-#### `predication_data`
+The CSV should have one row per subject. For example, `idno,le_wk,dead_censor` could be followed by `101,87.4,1` for a death at 87.4 weeks and `102,95.0,0` for a subject right-censored at 95 weeks.
 
-These parameters determine how testing data will be sampled for the interval, window, cumulative, and resample age-based subsets. 
+#### Survival formulas
 
-* `filter_interval$intervals` A list of named character strings were the names are the age variable desired to sample over with the suffix `_ns`, and the strings are an interval over which the origianl data will be sampled.
-* `filter_window`
-  - `age_var` - a character string specifying the age variable over which to sample
-  - `start` - a numeric value specifying the lower bound for the first window
-  - `end` - a numeric value specifying the maximum value for the last upper bound
-  - `window_size_vector` - a list of numeric values specifying various size for the sampling window
-  - `step` - a numeric value specifying the number of units to step forard the bounds of each sampling window.
-*  
+```yaml
+individual_cox:
+  - "~ Class"
+  - "~ Class + sex * strain"
+  - "~ Class + sex + strata(strain)"
+combined_cox:
+  forms:
+    - "~ <class+> + sex + strain"
+    - "~ <probs+> + sex + strata(strain)"
+    - "~ <probs+> + sex + strata(strain) + frailty(cohort)"
+  tts: [NULL, NULL, NULL]
+```
+
+- `individual_cox` supplies one-sided formulas for each trait's class models. Use `Class` for the class term. The report code supplies the survival response.
+- `combined_cox.forms` supplies one-sided formulas across traits. `<class+>` and `<probs+>` expand to additive class or posterior-probability terms. The corresponding `*` placeholders expand those terms with R's interaction operator.
+- `combined_cox.tts` follows the order of `forms`. Use a YAML `NULL` for a formula without time transformations. For a formula that uses `tt()`, supply quoted R function definitions in the same order as the transformed terms, for example `["function(x, t, ...) x * log(t + 20)"]`.
+
+#### Age windows and measurement frequency
+
 ```yaml
 prediction_data:
   filter_interval:
     intervals:
-      - [age_wk_ns: "(13, 65)"]
-      - [age_wk_ns: "[39, 21)"]
-      - [age_wk_ns: "[65, 117)"]
-    names:
+      - [age_wk_ns: "[6.5, 60]"]
+      - [age_wk_ns: "[19.5, 60]"]
   filter_window:
     age_var: "age_wk"
-    start: 13 # 3 months
-    end: 117 # 27 months
-    window_size_vector: [26.1, 52.1, 78] # 6, 12, 18 months
-    step: 26 # 6 months
+    start: 6.5
+    end: 117
+    window_size_vector: [26, 52]
+    step: 13
   filter_cumulative:
     age_var: "age_wk"
-    start_vector: [13, 39] # 3 and 9 months
-    end: 117 # 27 months
-    step: 26 # 6 months
+    start_vector: [6.5, 19.5]
+    end: 117
+    step: 13
   resample:
     age_var: "age_wk"
-    fraction_vector: [.75, .667, .5, .337, .25]
+    fraction_vector: [0.25, 0.5, 0.75, 1]
 ```
-### Testing Config
+
+- `filter_interval.intervals` lists fixed intervals keyed by the original-scale age column with the `_ns` suffix. Square brackets include a boundary and parentheses exclude it. For example, `"[19.5, 60)"` includes 19.5 and excludes 60.
+- `filter_window` moves fixed-width windows from `start` toward `end` in increments of `step`. Each value of `window_size_vector` defines a width in the units of `age_var`.
+- `filter_cumulative` anchors a series at each value in `start_vector` and advances the upper bound toward `end` by `step`.
+- `resample.fraction_vector` gives fractions of measurements to retain, expressed as numbers from greater than zero through one. For `filter_window`, `filter_cumulative`, and `resample`, specify the base age name in `age_var`, such as `"age_wk"`.
+
+#### Subject metadata and train/test split
+
+| Field | Value and effect |
+| --- | --- |
+| `meta_dataset.id` | Subject identifier column. Use a numeric ID such as `"idno"`, with the same column name and values in the linked files. Stage 01 coerces longitudinal IDs to numeric. |
+| `meta_dataset.age_var` | Age columns in increasing polynomial order. For `["age_wk", "age_wk2"]`, provide both columns in the longitudinal data. The first is the underlying age for follow-up checks and plotting. |
+| `meta_dataset.covariates` | Columns to carry through preparation, such as `["sex", "strain"]`. Include the variables needed for split stratification and downstream formulas. |
+| `meta_dataset.covariates_dummy` | Existing indicator columns used by model formulas, such as `["sex_F", "strain_HET3"]`. Supply these columns in the input CSVs. |
+| `meta_dataset.train_test.sample_by` | Categorical columns used together to stratify the subject-level split, such as `["sex", "strain"]`. |
+| `meta_dataset.train_test.split` | Training fraction, such as `0.8` for an 80/20 split. Measurements from a given subject are kept together. |
+
+Stage 01 retains subjects shared across all configured outcomes after dropping rows with missing outcome values. When adapting an external validation or prediction config, keep the outcome entries in the same order as training and match the measurement units, age terms, and model covariate coding.
+
+#### One model specification per outcome
+
+`datasets` is a YAML list. The following entry shows the nesting for a body-weight outcome:
+
 ```yaml
-out_tag: all   # this will be the name of output files
-tag_time: FALSE   # pretty s
-ure this is an appendage
-plan: multicore   # Input for "plan" function or the R Futures Package
-ncpus: 10   # Number of CPUs to use when running in parrallel
-sample_n: FALSE   # Integer providing desired sample size to reduce computation
-center: TRUE   # Boolean specifying to center age variables around mean (note this will not show on figures, only in the model)
-scale: FALSE   # Boolean specifying to scale age variabeles to standard deviations
-survival_dataset: 
-  path: "../00c_survival_data/output/main_cat_surv.csv" # csv providing id, age, age of death, censor, date of death (tod)
-  id: "idno"    # to specify id column
-  age_var: "age_wk"  # to specify age column
-  age_death: "le_wk" # to specify age of death
-  event: "dead_censor" # to specify censor column
-  tod: "tod"   # to specify date of death
-  covariates: "sex_M + strain_HET3" # These will be the covariabtes of the cox models
-datasets: # list of datasets with corresponding outcomes. The one dataset case has not been tested and is likely to fail
-- name: "slam" # name of dataset
-  path: "../00b_dataset_mods/output/data/test/slam_bw_og.csv" # path to csv
-  outcome: "bw" # specify outcome column
-  age_var: ["age_wk", "age_wk2"] # specify age variables (these must be in increasing polynomial order)
-  id: "idno" # specify id 
-  covariates: ["sex", "strain"] # specify covariates 
-  covariates_dummy: ["sex_M", "strain_HET3"] # specify dummy variables 
-  numeric: ["bw", "idno", "le_wk"] # specify numeric variables
-  factor: ["cohort"] # specify factor variables 
-  train_test:
-    sample_by: ["sex", "strain"] # specify covariates to equally split by
-    split: .8 # split proportion (80 train, 20 test)
-  model:
-    fixed: "~ age_wk + age_wk2 + sex_F * strain_HET3" # 
-    fixcov: ["sex_F", "strain_HET3"]
-    mixture: "~ age_wk + age_wk2" 
-    random: 
-      - "~ 1"
-      - "~ age_wk"
-      - "~ age_wk + age_wk2"
-    idiag: [FALSE, TRUE]
-    nwg: [FALSE, TRUE]
-    ng_max: 5
-  prediction_data:
-    filter_interval:
-      intervals:
-        - [age_wk_ns: "(0, 57.50)"]
-        - [age_wk_ns: "[57.50,86.25)"]
-        - [age_wk_ns: "[86.25,103.50)"]
-        - [age_wk_ns: "[103.50,Inf)"]
-        - [age_wk_ns: "[57.50,103.50]"]
-      names:
-    filter_window:
-      age_var: "age_wk"
-      start: 0
-      end: 165
-      window_size_vector: 52.1429
-      step: 10
-    filter_cumulative:
-      age_var: "age_wk"
-      start_vector: 0
-      end: 165
-      step: 10
-    resample:
-      age_var: "age_wk"
-      fraction_vector: [.75, .667, .5, .337, .25]
-  labels:
-    oc_name: "Body Weight"
-    oc_units: "(g)"
-    age_var_name: "Age"
-    age_var_units: "(weeks)"
-    data_name: "SLAM Body Weight"
-  harmonize:
-    execute: TRUE
-    formula: "~ age_wk + age_wk2 + sex * strain + (1|idno)"
-    variable: "cohort"
-
-- name: "slam"
-  path: "../00b_dataset_mods/output/data/test/slam_fat_og.csv"
-  outcome: "fat"
-  age_var: ["age_wk", "age_wk2"]
-  id: "idno"
-  covariates: ["sex", "strain"]
-  covariates_dummy: ["sex_M", "strain_HET3"]
-  numeric: ["fat", "idno", "le_wk"]
-  factor: ["cohort"]
-  train_test:
-    sample_by: ["sex", "strain"]
-    split: .8
-  model:
-    fixed: "~ age_wk + age_wk2"
-    mixture: "~ age_wk + age_wk2" 
-    random: 
-      - "~ 1"
-      - "~ age_wk"
-      - "~ age_wk + age_wk2"
-    idiag: [FALSE, TRUE]
-    nwg: [FALSE, TRUE]
-    ng_max: 5
-  prediction_data:
-    filter_interval:
-      intervals:
-        - [age_wk_ns: "(0, 57.50)"]
-        - [age_wk_ns: "[57.50,86.25)"]
-        - [age_wk_ns: "[86.25,103.50)"]
-        - [age_wk_ns: "[103.50,Inf)"]
-        - [age_wk_ns: "[57.50,103.50]"]
-      names:
-    filter_window:
-      age_var: "age_wk"
-      start: 0
-      end: 165
-      window_size_vector: 52.1429
-      step: 10
-    filter_cumulative:
-      age_var: "age_wk"
-      start_vector: 0
-      end: 165
-      step: 10
-    resample:
-      age_var: "age_wk"
-      fraction_vector: [.75, .667, .5, .337, .25]
-  labels:
-    oc_name: "Body Fat"
-    oc_units: "(g)"
-    age_var_name: "Age"
-    age_var_units: "(weeks)"
-    data_name: "SLAM Body Fat"
-  harmonize:
-    execute: TRUE
-    formula: "~ age_wk + age_wk2 + sex * strain + (1|idno)"
-    variable: "cohort"
-
+datasets:
+  - name: "slam"
+    path: "../00b_dataset_mods/output/slam_c1-c10/data/slam_bw_og.csv"
+    outcome: "bw"
+    model:
+      fixed: "~ age_wk + age_wk2 + sex_F * strain_HET3"
+      fixcov: ["sex_F", "strain_HET3"]
+      mixture: "~ age_wk + age_wk2"
+      random:
+        - "~ 1"
+        - "~ age_wk"
+        - "~ age_wk + age_wk2"
+      idiag: [FALSE, TRUE]
+      nwg: [FALSE, TRUE]
+      ng_max: 5
+    labels:
+      oc_name: "Body Weight"
+      oc_units: "(g)"
+      age_var_name: "Age"
+      age_var_units: "(weeks)"
+      data_name: "SLAM Body Weight"
+    harmonize:
+      execute: TRUE
+      formula: "~ age_wk + age_wk2 + sex * strain + (1|idno)"
+      variable: "cohort"
 ```
 
+| Field within a dataset entry | Value and effect |
+| --- | --- |
+| `name`, `path`, `outcome` | Dataset identifier used in run metadata, source path, and numeric response column. Stage 01 reads CSVs and single-object `.RDATA` inputs. |
+| `model.fixed` | Right-hand side for the fixed effects. The pipeline prepends the response column. |
+| `model.fixcov` | Names of fixed-effect covariate columns used with the fit, such as the sex and strain indicators above. List the individual columns used in an interaction. |
+| `model.mixture` | Right-hand side for terms whose fixed-effect coefficients can differ across latent classes. |
+| `model.random` | Candidate right-hand sides for subject-level random effects. The example tries a random intercept, a random linear age slope, and random linear and quadratic age slopes. |
+| `model.idiag` | Boolean candidates. `TRUE` uses a diagonal random-effects covariance matrix. `FALSE` allows covariance between random effects. |
+| `model.nwg` | Boolean candidates. `TRUE` allows class-specific proportional scaling of the random-effects covariance matrix in multi-class fits. |
+| `model.ng_max` | Largest class count to evaluate. The candidate grid starts at one class. |
+| `labels` | `oc_name` and `oc_units` label the response. `age_var_name` and `age_var_units` label time. `data_name` labels the dataset in reports. |
+| `harmonize` | `execute` enables harmonization. `formula` specifies the adjustment model, and `variable` identifies the grouping column or columns, such as `"cohort"` or `["cohort", "site"]`. Set `execute: FALSE` when the analysis calls for no harmonization. |
 
-## How to use on Biowulf
+## Find outputs
 
-This repository runs using predominantly R code, a little shell, and yaml 
-files for configuration. 
+The file-based workflow passes a run-specific YAML manifest between stages. Generated files are generally under the producing stage's `output/` directory.
 
-### Step 1: Installation
+| Stage | What to look for |
+| --- | --- |
+| [01 · Prepare data](01_prep_model_data) | Prepared measurements and a run manifest. |
+| [02 · Fit candidates](02_model) | Candidate LCMM fits and the manifest consumed by model selection. |
+| [03 · Select models](03_model_select) | Comparison report and selected fits. The selector ranks converged candidates by BIC after requiring the smallest class to contain at least 5% of subjects and applying any requested class-count constraint. |
+| [04 · Create census](04_create_census) | Subject-level class assignments and posterior probabilities. Look for `output/RUN_TAG/complete_census.csv`. |
+| [05 · Build prediction datasets](05_prediction_data) | Age-window and measurement-subsampling datasets used to evaluate class assignment. |
+| [06 · Create figures](06_create_figures) and [07 · Display figures](07_display_figures) | Run-level figures, tables, and reports. The stage 06 manifest links training to external validation or prediction. |
+| [Publication figures](99_pub_ready_figs) and [figure deck](figures) | Publication panels in `99_pub_ready_figs/output/`, the rendered `figures/final_figure_deck.html`, and numbered panel exports in `figures/output/panels/`. |
 
-```
-cd /data/$USER
-```
+The separate analysis directories cover [joint longitudinal–survival models](94_jointlcm), [treatment response](97_treatment_response), [genotype analyses](98_itp_genotype), and other sensitivity and descriptive analyses. See the driver for the subset run automatically.
 
-```
-git clone https://github.com/wfmueller29/metabolic-class.git
-```
-
-### Step 2: Run code
-
-Move to correct working Directory
-```
-cd /data/$USER/metabolic-class/analysis
-```
-
-Submit general_prep_model_data.R with correct config file as a command line 
-argument. If no config file is provided, the test config is run
-
-```
-bash submit/02_submit_prep_data.sh <Config file path>
-```
-
-Submit model.R.
-
-```
-bash submit/03_submit_models.sh <Name of output directory from prep model>
-```
-
-
+For questions about the code, open a [GitHub issue](https://github.com/wfmueller29/metabolic-class/issues). Include the commit, command, run tag, and error message. When referencing a run, record the repository URL, its commit SHA, and the configuration used. This project builds on [`traj_models`](https://github.com/wfmueller29/traj_models).
