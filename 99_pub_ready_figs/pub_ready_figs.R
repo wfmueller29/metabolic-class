@@ -323,7 +323,48 @@ save_png <- function(plot, dir, name, width = 4, height = 5, dpi = 300) {
                   plot = plot, width = width, height = height, dpi = dpi)
 }
 
+# ---- source data (Data S1) --------------------------------------------------
+# Each graph panel also writes <name>.csv beside its PNG, labelled as the
+# published figure is. figures/data_s1.R collects them into the workbook.
+source("../figures/source_data.R")
+
+# Save a table panel's PNG. Tables get no Data S1 sheet: their values are
+# printed in the figure (see TABLE_PATTERNS in figures/data_s1.R)
+save_table_png <- function(ft, file) {
+  invisible(flextable::save_as_image(ft, file, res = 600))
+}
+
 # ---- define-class panels ----------------------------------------------------
+# Source data uses the published legends. The legend title names the class
+# system. Figures 1, 5B-C and S1 print classes as "1 (Early-peak)"; the
+# sex/strain figures (2, S4) print "Class 4" as the pipeline does; S9 prints
+# "Class 1" with no legend title.
+CLASS_SYSTEM_TITLE <- c(bw = "BW class", fat = "FM class", gluc = "FBG class",
+                        adiposity = "Adiposity class")
+DESCRIPTOR_LEGEND_ENVS <- c("all_env", "adiposity_env", "itp_env")
+# the adiposity config numbers its two classes locally as 4 and 5; published as 9 and 10
+ADIPOSITY_LOCAL_CLASS <- c("4" = "9", "5" = "10")
+
+published_class <- function(x, env_name) {
+  if (!env_name %in% DESCRIPTOR_LEGEND_ENVS) return(x)
+  bad <- unique(x[!grepl("^Class [0-9]+$", x)])
+  if (length(bad)) stop("unexpected class label: ", paste(bad, collapse = ", "))
+  k <- sub("^Class ", "", x)
+  if (env_name == "adiposity_env") {
+    local <- k %in% names(ADIPOSITY_LOCAL_CLASS)
+    k[local] <- ADIPOSITY_LOCAL_CLASS[k[local]]
+  }
+  class_legend_label(k)
+}
+
+write_define_class_data <- function(g, dir, name, p, env_name) {
+  system <- if (p$outcome == "km") sub("^km_", "", p$name) else sub("^.*_by_", "", p$name)
+  title <- if (startsWith(env_name, "itp_geno")) "Class" else CLASS_SYSTEM_TITLE[[system]]
+  df <- if (p$outcome == "km") km_data(g, title) else trajectory_data(g, Y_LABEL[[p$outcome]], title)
+  df[[1]] <- published_class(df[[1]], env_name)
+  write_csv_panel(df, dir, name)
+}
+
 # Collect the ITP-genotype trajectory/KM ggplots as they are rendered, to
 # assemble the S9 composite panels (controls = A, treated = B) after the loop.
 itp_geno_ggplots <- new.env()
@@ -367,6 +408,7 @@ for (env_name in names(OUTCOME_ENVS)) {
     keep_legend <- startsWith(env_name, "itp_geno")
     g_out <- if (keep_legend) g else g + ggplot2::theme(legend.position = "none")
     save_png(g_out, out_dir, p$name)
+    write_panel_data(write_define_class_data, g_out, out_dir, p$name, p, env_name)
 
     # keep the legend'd ITP-genotype plot for the S9 composite assembly below
     if (keep_legend)
@@ -424,6 +466,21 @@ assemble_itp_composite <- function(envs, cohorts, group, file) {
   dir.create(dirname(file), recursive = TRUE, showWarnings = FALSE)
   ggplot2::ggsave(file, full, width = 9, height = 11, dpi = 300, bg = "white")
   message("wrote S9 composite: ", file)
+
+  # Source data: the block's six plots in one sheet. "Panel" is the row title
+  # drawn in the figure; "Plot" says which of its two plots a row belongs to.
+  write_panel_data(function(x, dir, name) {
+    parts <- lapply(seq_along(envs), function(k) {
+      panel <- paste0(group, " (", cohorts[[k]], ")")
+      tr <- trajectory_data(gp(envs[[k]], "bw_by_bw"), Y_LABEL[["bw"]])
+      km <- km_data(gp(envs[[k]], "km_bw"))
+      dplyr::bind_rows(
+        data.frame(Panel = panel, Plot = "Body weight", tr, check.names = FALSE),
+        data.frame(Panel = panel, Plot = "Survival", km, check.names = FALSE)
+      )
+    })
+    write_csv_panel(do.call(dplyr::bind_rows, parts), dir, name)
+  }, NULL, dirname(file), sub("[.]png$", "", basename(file)))
 }
 
 assemble_itp_composite(
@@ -445,6 +502,18 @@ VALIDATION_PANELS <- list(
   list(i = 3, name = "cum_coef",       kind = "coef"),
   list(i = 4, name = "cum_concord",    kind = "concord")
 )
+
+# Source data (S6C-F, S6I-L): each point and its 95% CI (estimate +/- 1.96 SE,
+# as 06's plot_concord_lp draws it), headed as the published panels are
+write_validation_data <- function(g, dir, name, p) {
+  group <- if (startsWith(p$name, "window")) "Window size" else "Lower bound (weeks)"
+  y <- if (p$kind == "coef") "Linear predictor" else "Concordance"
+  cols <- c("Upper bound age (weeks)", y, group, "95% CI lower", "95% CI upper")
+  out <- errorbar_data(g, cols)
+  # 07 labels the window sizes "2 measures" etc.; the published legend prints 2, 3, 4
+  if (group == "Window size") out[[group]] <- sub(" measures$", "", out[[group]])
+  write_csv_panel(out, dir, name)
+}
 
 for (env_name in names(VALIDATION_ENVS)) {
   path <- VALIDATION_ENVS[[env_name]]
@@ -469,6 +538,7 @@ for (env_name in names(VALIDATION_ENVS)) {
         ggplot2::ylab("Concordance") + ggplot2::xlab("Upper bound age (weeks)")
     }
     save_png(g + ggplot2::theme(legend.position = "none"), out_dir, p$name)
+    write_panel_data(write_validation_data, g, out_dir, p$name, p)
   }
 }
 
@@ -763,7 +833,7 @@ if (TRUE) {
     # from save_as_image(); it was being swallowed by `...` and every table
     # here silently rendered at the default res = 200 (~600-960 px), which is
     # why 1N/2I/5D/5I/S3C/S4I/S4R were the lowest-resolution panels in the deck.
-    invisible(save_as_image(ft, file, res = 600))
+    save_table_png(ft, file)
     }
 
     demographics_table(all_env, "output/tables/demographics_slam.png",
@@ -830,7 +900,7 @@ if (TRUE) {
       set_table_properties(layout = "autofit") %>%
       fit_to_width(max_width = max_width, inc = .25, max_iter = 100)
 
-    invisible(save_as_image(pc_ft, "output/tables/partial_correlation.png", res = 600))
+    save_table_png(pc_ft, "output/tables/partial_correlation.png")
   })
   # reference_class: derive the reference (dropped) class for an outcome from
   # t1_df. Defined here, ABOVE the table blocks, because tbl() evaluates its block
@@ -872,7 +942,7 @@ if (TRUE) {
       autofit() %>%
       set_table_properties(layout = "autofit") %>%
       fit_to_width(max_width = max_width, inc = .25, max_iter = 100)
-    invisible(save_as_image(ft, file, res = 600))
+    save_table_png(ft, file)
   }
 
   tbl("hr_adiposity", {
@@ -1175,7 +1245,7 @@ if (TRUE) {
       set_table_properties(layout = "autofit") %>%
       fit_to_width(max_width = max_width, inc = .25, max_iter = 100)
 
-    invisible(save_as_image(hr_table, "output/tables/hr_treatment.png", res = 600))
+    save_table_png(hr_table, "output/tables/hr_treatment.png")
   })
   tbl("hr_itp", {
     # ---- hr_itp ----------------------------------------------------------
@@ -1244,9 +1314,502 @@ if (TRUE) {
       set_table_properties(layout = "autofit") %>%
       fit_to_width(max_width = max_width, inc = .25, max_iter = 100)
 
-    invisible(save_as_image(hr_table, "output/tables/hr_km_external.png", res = 600))
+    save_table_png(hr_table, "output/tables/hr_km_external.png")
   })
 
+}
+
+# =============================================================================
+# LANDMARK FOREST
+#
+# Tertile HR forest for the 45- and 60-week landmark validations, styled as
+# 4G/S7G. It combines two stage-07 runs, so it is built here, not in 07.
+# (4G and S7G in this file mean R1's 07 tertile forests; R2 places this forest
+# and the held-out one below instead.)
+#
+# INPUT: save_figtabs$km_hr_combine_validation_forest_hr in each landmark
+# workspace -- one table per window: column 1 is SLAM's `final` string (HR, CI),
+# column `pval` is the model p-value. Stars come from STAR_RULES via stars().
+# The plotting helpers are copied from the forest section of
+# 07_display_figures.Rmd so this forest matches 4G; keep them in step.
+#
+# OUTPUT: output/landmark/forest.png, 10 x 8.4 in like 4G (4 windows x 3 rows).
+# =============================================================================
+
+LANDMARK_ENVS <- list(
+  "45" = "../07_display_figures/output/slam_c1-10_x_slam_c16-c18_landmark45_age_bwfatgluc/workspace.RDATA",
+  "60" = "../07_display_figures/output/slam_c1-10_x_slam_c16-c18_landmark_age_bwfatgluc/workspace.RDATA"
+)
+
+# window as named in 07 -> lower bound shown in the figure. The upper bound is
+# shown as the landmark: the landmark data stop at L, so every window past L
+# gives identical HRs (checked to 4 dp in both reports). No measurement falls
+# between 19.4 and 19.7 weeks, so 19.5 and 19.6 select the same data.
+LANDMARK_WINDOWS <- c("[6.5, 84.5]" = "6.5", "[19.6, 84.6]" = "19.5")
+
+forest_tertile_palette <- setNames(c("#00B400", "#FFA024", "#EB2100"), 1:3)
+
+# ggforest's annotation font size: fontsize(0.7) * (11pt -> mm)
+forest_font_mm <- 0.7 * 11 / 72.27 * 25.4
+
+# reduce a cut2 interval label "[0.002665,0.008639)" -> "[0.00267, 0.00864)"
+round_boundary <- function(x, digits = 3) {
+  start <- regexpr("\\[", x)
+  if (start == -1) {
+    return(x)
+  }
+  bracket <- substring(x, start)
+  close <- substr(bracket, nchar(bracket), nchar(bracket))
+  inner <- substr(bracket, 2, nchar(bracket) - 1)
+  parts <- as.numeric(strsplit(inner, ",")[[1]])
+  paste0("[", signif(parts[1], digits), ", ", signif(parts[2], digits), close)
+}
+
+# parse "HR = 1.2513 (1.0542, 1.4853)*" -> value/lower/upper
+forest_parse_final <- function(final) {
+  m <- regmatches(final, regexec(
+    "HR = ([0-9.eE+-]+) \\(([0-9.eE+-]+), ([0-9.eE+-]+)\\)(\\**)", final
+  ))[[1]]
+  data.frame(
+    value = as.numeric(m[2]), lower = as.numeric(m[3]),
+    upper = as.numeric(m[4]), stars = m[5], stringsAsFactors = FALSE
+  )
+}
+
+# significance stars -> p-value column text
+forest_pval_text <- function(stars) {
+  dplyr::case_when(
+    stars == "***" ~ "<0.001 ***",
+    stars == "**" ~ "<0.01 **",
+    stars == "*" ~ "<0.05 *",
+    TRUE ~ "n.s."
+  )
+}
+
+# cut2 can print the cut point two labels share at different precision:
+# "[0.870,1.04)" then "[1.035,4.14]". Rounding "1.035" again gives 1.03, a
+# double rounding. Each shared cut is shown as printed in whichever label has
+# fewer digits, which is cut2's own rounding of the true value.
+shared_cut_labels <- function(x) {
+  b <- substring(x, regexpr("[", x, fixed = TRUE))
+  lo <- sub("^\\[([^,]+),.*$", "\\1", b)
+  hi <- sub("^[^,]+,(.+).$", "\\1", b)
+  ndig <- function(s) nchar(sub("^0+", "", gsub("[^0-9]", "", s)))
+  for (i in seq_along(b)[-1]) {
+    cut <- if (ndig(hi[i - 1]) <= ndig(lo[i])) hi[i - 1] else lo[i]
+    hi[i - 1] <- cut
+    lo[i] <- cut
+  }
+  paste0("[", lo, ",", hi, substring(b, nchar(b)))
+}
+
+# one window table -> tidy rows, with a reference (tertile 1) row at HR = 1
+forest_tidy_panel <- function(df, facet_name, group_prefix) {
+  finals <- df[[1]]
+  parsed <- do.call(rbind, lapply(finals, forest_parse_final))
+  n <- length(finals)
+  group <- seq_len(n) + 1
+  ref_row <- data.frame(
+    facet = facet_name, group = 1,
+    row_label = paste0(group_prefix, " 1 (reference)"),
+    value = 1, lower = NA, upper = NA,
+    hr_val = "Reference", hr_ci = "", pval_text = "",
+    stringsAsFactors = FALSE
+  )
+  main_rows <- data.frame(
+    facet = facet_name, group = group,
+    row_label = paste0(
+      group_prefix, " ", group, " ",
+      vapply(shared_cut_labels(rownames(df)), round_boundary, character(1))
+    ),
+    value = parsed$value, lower = parsed$lower, upper = parsed$upper,
+    hr_val = sprintf("%.2f", parsed$value),
+    hr_ci = sprintf("(%.2f - %.2f)", parsed$lower, parsed$upper),
+    pval_text = forest_pval_text(
+      vapply(df$pval, function(p) stars(suppressWarnings(as.numeric(p))), character(1))
+    ),
+    stringsAsFactors = FALSE
+  )
+  rbind(ref_row, main_rows)
+}
+
+# Forest source data (Data S1) from saved HR tables (column 1 = SLAM's
+# `final` string, `pval` = the model p-value), one block per facet
+forest_data <- function(tabs, facets, group_prefix, facet_title) {
+  out <- do.call(rbind, lapply(seq_along(tabs), function(k) {
+    r <- forest_tidy_panel(tabs[[k]], facets[[k]], group_prefix)
+    data.frame(r$facet, r$row_label, r$value, r$lower, r$upper,
+               c(NA, suppressWarnings(as.numeric(tabs[[k]]$pval))))
+  }))
+  names(out) <- c(facet_title, group_prefix, "Hazard ratio", "95% CI lower",
+                  "95% CI upper", "p-value")
+  out
+}
+
+forest_plot_style <- function(data, palette, legend_title, title = NULL) {
+  groups_asc <- sort(unique(data$group))
+  data <- data %>%
+    dplyr::mutate(
+      facet = factor(facet, levels = unique(facet)),
+      group_y = factor(group, levels = rev(groups_asc)),
+      group_c = factor(group, levels = groups_asc)
+    ) %>%
+    dplyr::arrange(facet, group) %>%
+    dplyr::mutate(stripe_fill = ifelse(dplyr::row_number() %% 2 == 0, "#00000033", "#FFFFFF33"))
+
+  lg_lo <- log10(min(data$lower, na.rm = TRUE))
+  lg_hi <- log10(max(data$upper, na.rm = TRUE))
+  d <- lg_hi - lg_lo
+
+  x_label <- 10^(lg_lo - 1.0 * d)
+  x_hr <- 10^(lg_lo - 0.35 * d)
+  x_stars <- 10^(lg_hi + 0.13 * d)
+  x_min <- 10^(lg_lo - 1.05 * d)
+  x_max <- 10^(lg_hi + 0.30 * d)
+
+  max_break <- round(10^lg_hi)
+  x_breaks <- seq(1, max_break, by = 1)
+
+  ggplot(data, aes(y = group_y)) +
+    geom_tile(aes(x = 1, y = group_y, fill = stripe_fill), width = Inf, height = 1) +
+    scale_fill_identity() +
+    geom_vline(xintercept = 1, linetype = 3, color = "black") +
+    geom_errorbarh(
+      data = ~ dplyr::filter(.x, !is.na(lower)),
+      aes(xmin = lower, xmax = upper, color = group_c), height = 0.15
+    ) +
+    geom_point(aes(x = value, color = group_c), shape = 15, size = 4) +
+    geom_text(aes(x = x_label, label = row_label), hjust = 0, size = forest_font_mm) +
+    geom_text(aes(x = x_hr, label = hr_val), hjust = 0.5, vjust = -0.1, size = forest_font_mm) +
+    geom_text(aes(x = x_hr, label = hr_ci), hjust = 0.5, vjust = 1.2, size = forest_font_mm, fontface = "italic") +
+    geom_text(aes(x = x_stars, label = pval_text), hjust = 0, size = forest_font_mm, fontface = "italic") +
+    scale_color_manual(
+      values = palette, name = legend_title,
+      breaks = as.character(groups_asc), limits = as.character(groups_asc)
+    ) +
+    scale_x_log10(
+      breaks = x_breaks, labels = function(b) sprintf("%g", b),
+      limits = c(x_min, x_max), expand = expansion(mult = c(0.01, 0.01))
+    ) +
+    facet_grid(rows = vars(facet), scales = "free_y", space = "free_y", switch = "y") +
+    labs(x = "Hazard Ratio", y = NULL, title = title) +
+    theme_light() +
+    theme(
+      panel.grid.minor = element_blank(),
+      panel.grid.major.y = element_blank(),
+      panel.border = element_rect(color = "grey50", fill = NA, linewidth = 0.5),
+      panel.spacing = unit(4, "pt"),
+      strip.placement = "outside",
+      strip.background = element_blank(),
+      strip.text.y.left = element_text(angle = 0, face = "bold", hjust = 0.5, color = "black"),
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      plot.title = element_text(hjust = 0.5)
+    )
+}
+
+# facets in KM-grid order: 45-week row, then 60-week row; windows left to right
+landmark_rows <- list()
+landmark_tabs <- list()     # the same tables, kept for the source data
+landmark_facets <- character(0)
+for (lm in names(LANDMARK_ENVS)) {
+  path <- LANDMARK_ENVS[[lm]]
+  if (!file.exists(path)) {
+    skip("landmark forest -- not found: ", path)
+    next
+  }
+  e <- new.env()
+  load(path, envir = e)
+  tabs <- e$save_figtabs$km_hr_combine_validation_forest_hr
+  if (is.null(tabs)) {
+    skip("landmark forest -- ", lm, " workspace has no pval tables; re-render its stage 07")
+    next
+  }
+  windows <- vapply(tabs, function(t) colnames(t)[1], character(1))
+  for (w in names(LANDMARK_WINDOWS)) {
+    if (is.na(match(w, windows))) {
+      skip("landmark forest -- ", lm, "-week landmark has no window ", w)
+      next
+    }
+    # window only, as in 4G/S7G; the landmark spanner is added in layout
+    facet <- paste0("[", LANDMARK_WINDOWS[[w]], ", ", lm, "]")
+    landmark_rows[[length(landmark_rows) + 1]] <-
+      forest_tidy_panel(tabs[[match(w, windows)]], facet, "Tertile")
+    landmark_tabs[[length(landmark_tabs) + 1]] <- tabs[[match(w, windows)]]
+    landmark_facets <- c(landmark_facets, facet)
+  }
+}
+
+if (length(landmark_rows) == length(LANDMARK_ENVS) * length(LANDMARK_WINDOWS)) {
+  landmark_forest <- forest_plot_style(
+    do.call(rbind, landmark_rows),
+    palette = forest_tertile_palette,
+    legend_title = "HR tertile"
+  )
+  save_png(landmark_forest, file.path("output", "landmark"), "forest", width = 10, height = 8.4)
+  write_panel_data(function(tabs, dir, name) {
+    write_csv_panel(forest_data(tabs, landmark_facets, "Tertile", "Age range (weeks)"), dir, name)
+  }, landmark_tabs, file.path("output", "landmark"), "forest")
+}
+
+# =============================================================================
+# HELD-OUT WINDOW FOREST (Figure 4I)
+#
+# All ten held-out validation windows, [6.5, 19.5] to [6.5, 136.5], in one
+# forest on one axis. Replaces 07's split 4G/S7G forests. Same input and helpers
+# as the landmark forest above. No legend: the figure's shared HR tertile key
+# covers it.
+#
+# OUTPUT: output/heldout_windows/forest.png, 10 in wide like 4G, at 4G's 0.7 in
+# per row (10 windows x 3 rows = 21 in), so text prints at 4G's size when placed
+# at the same width.
+# =============================================================================
+
+HELDOUT_WORKSPACE <- "../07_display_figures/output/slam_c1-10_x_slam_c16-18_age_bwfatgluc/workspace.RDATA"
+
+heldout_tabs <- NULL
+if (file.exists(HELDOUT_WORKSPACE)) {
+  e <- new.env()
+  load(HELDOUT_WORKSPACE, envir = e)
+  heldout_tabs <- e$save_figtabs$km_hr_combine_validation_forest_hr
+} else {
+  skip("held-out window forest -- not found: ", HELDOUT_WORKSPACE)
+}
+
+if (is.null(heldout_tabs)) {
+  skip("held-out window forest -- workspace has no pval tables; re-render its stage 07")
+} else {
+  windows <- vapply(heldout_tabs, function(t) colnames(t)[1], character(1))
+  keep <- which(grepl("^\\[6\\.5, [0-9.]+\\]$", windows))
+  keep <- keep[order(as.numeric(sub("^\\[6\\.5, ([0-9.]+)\\]$", "\\1", windows[keep])))]
+
+  if (length(keep) != 10) {
+    skip("held-out window forest -- expected 10 windows from 6.5, found ", length(keep))
+  } else {
+    heldout_rows <- lapply(keep, function(i) forest_tidy_panel(heldout_tabs[[i]], windows[i], "Tertile"))
+    heldout_forest <- forest_plot_style(
+      do.call(rbind, heldout_rows),
+      palette = forest_tertile_palette,
+      legend_title = "HR tertile"
+    ) + ggplot2::theme(legend.position = "none")
+    out_dir <- file.path("output", "heldout_windows")
+    save_png(heldout_forest, out_dir, "forest", width = 10, height = 21)
+
+    # Data S1: the plotted values, with the p-value behind each star
+    heldout_data <- do.call(rbind, lapply(seq_along(keep), function(k) {
+      r <- heldout_rows[[k]]
+      data.frame(r$facet, r$row_label, r$value, r$lower, r$upper,
+                 c(NA, suppressWarnings(as.numeric(heldout_tabs[[keep[k]]]$pval))))
+    }))
+    names(heldout_data) <- c("Age range (weeks)", "Tertile", "Hazard ratio",
+                             "95% CI lower", "95% CI upper", "p-value")
+    write_csv_panel(heldout_data, out_dir, "forest")
+  }
+}
+
+# =============================================================================
+# STAGE 07 PANELS: SOURCE DATA
+#
+# Panels placed straight from stage 07's PNGs (3B-3E, 4B-4H, S3A, S5B-S5M,
+# S6B, S6H, S7A-S7D) are written here, from the objects 07 keeps for them in
+# save_figtabs: data_s1_dose_km, data_s1_km_tertile, data_s1_classification,
+# data_s1_heatmap2 and data_s1_cox (07 chunk "figure lists"), plus the HR
+# tables its forests are drawn from. A workspace rendered before those entries
+# were added has none of them; its panels are skipped until 07 is re-rendered.
+#
+# OUTPUT: output/source_data_07/<07 out_tag>/<07 folder>/<PNG name>.csv, the
+# 07 PNG's path under a different root. figures/data_s1.R looks there for any
+# panel whose PNG comes from 07.
+# =============================================================================
+
+SD07_ROOT <- file.path("output", "source_data_07")
+sd07_dir <- function(tag, folder) file.path(SD07_ROOT, tag, folder)
+
+load_07 <- function(tag) {
+  path <- file.path("../07_display_figures/output", tag, "workspace.RDATA")
+  if (!file.exists(path)) {
+    skip("stage 07 source data -- not found: ", path)
+    return(NULL)
+  }
+  e <- new.env()
+  load(path, envir = e)
+  e
+}
+
+# One block of exports; a failure is reported and the rest of 99 still runs
+sd07_block <- function(label, expr) {
+  tryCatch(force(expr), error = function(e) skip("stage 07 source data ", label, " -- ", conditionMessage(e)))
+  invisible(NULL)
+}
+
+need_07 <- function(sf, name) {
+  x <- sf[[name]]
+  if (is.null(x)) stop("workspace has no save_figtabs$", name, "; re-render this config's stage 07")
+  x
+}
+
+# 07 labels the three window sizes "2 measures", "3 measures", "4 measures";
+# the published legends print 2, 3, 4
+window_label <- function(df) {
+  df[["Window size"]] <- sub(" measures$", "", df[["Window size"]])
+  df
+}
+
+# Life stages as the published S5 x axis prints them
+LIFE_STAGE_LABEL <- c("Early Life" = "Early", "Late life" = "Late", "Midlife" = "Mid",
+                      "Midlife and Late life" = "Mid & Late", "Oldest in Life" = "Oldest")
+life_stage_label <- function(df) {
+  x <- as.character(df[["Life Stage"]])
+  if (!all(x %in% names(LIFE_STAGE_LABEL))) {
+    stop("no published label for life stage: ", paste(setdiff(x, names(LIFE_STAGE_LABEL)), collapse = ", "))
+  }
+  df[["Life Stage"]] <- unname(LIFE_STAGE_LABEL[x])
+  df
+}
+
+# Combined Cox forest (4B, S6B, S6H): the rows survminer's ggforest() draws,
+# computed as ggforest computes them. A variable whose coefficient is not
+# estimable is drawn as "Reference" at HR = 1.
+combined_cox_data <- function(model, data) {
+  dc <- attr(model$terms, "dataClasses")
+  # 07 drops strata terms before ggforest, which cannot plot them
+  dc <- dc[!grepl("strata\\(", names(dc))]
+  terms <- dc[-1]
+  coef <- as.data.frame(broom::tidy(model, conf.int = TRUE))
+  rownames(coef) <- gsub("`", "", coef$term)
+  rows <- do.call(rbind, lapply(names(terms), function(var) {
+    if (terms[[var]] %in% c("factor", "character")) {
+      tab <- table(data[[var]])
+      data.frame(var = var, level = names(tab), N = as.integer(tab))
+    } else if (terms[[var]] == "numeric") {
+      data.frame(var = var, level = "", N = nrow(data))
+    } else {
+      stop("term type not handled: ", var, " (", terms[[var]], ")")
+    }
+  }))
+  est <- coef[paste0(rows$var, rows$level), ]
+  # variable names as printed in 4B / S6B / S6H
+  label <- vapply(rows$var, function(v) {
+    if (grepl("^prob[0-9]+$", v)) {
+      k <- sub("^prob", "", v)
+      paste0("Prob. Class ", k, " (", class_nickname(k), ")")
+    } else if (v == "sex") {
+      "Sex"
+    } else {
+      stop("no published label for: ", v)
+    }
+  }, character(1), USE.NAMES = FALSE)
+  ref <- is.na(est$estimate)
+  out <- data.frame(label, rows$level, rows$N,
+                    ifelse(ref, 1, exp(est$estimate)),
+                    ifelse(ref, NA, exp(est$conf.low)),
+                    ifelse(ref, NA, exp(est$conf.high)),
+                    ifelse(ref, NA, est$p.value))
+  names(out) <- c("Variable", "Level", "N", "Hazard ratio", "95% CI lower",
+                  "95% CI upper", "p-value")
+  out
+}
+
+# KMs by HR tertile, one per window (4C-4H, S7A-S7D)
+sd07_km_tertile <- function(tag, sf) {
+  plots <- need_07(sf, "data_s1_km_tertile")
+  for (i in seq_along(plots)) {
+    write_panel_data(write_km_data, plots[[i]], sd07_dir(tag, "km_combined_hr_validation"),
+                     paste0("plot_", names(plots)[[i]], "_", i), "HR tertile")
+  }
+}
+
+# Combined Cox forests; plot_N as 07 numbers them
+sd07_cox <- function(tag, sf, plots) {
+  cox <- need_07(sf, "data_s1_cox")
+  for (k in plots) {
+    data <- cox$data[[if (k <= cox$n_test) 1 else 2]]
+    write_panel_data(function(model, dir, name) {
+      write_csv_panel(combined_cox_data(model, data), dir, name)
+    }, cox$models[[k]], sd07_dir(tag, "forest"), paste0("plot_", k))
+  }
+}
+
+# ---- complete data: slam_c1-c10_age_all_bwfatgluc ----------------------------
+tag <- "slam_c1-c10_age_all_bwfatgluc"
+e07 <- load_07(tag)
+if (!is.null(e07)) {
+  sf <- e07$save_figtabs
+
+  # 3B-3D (plot_1, 4, 7): KM by class-probability quintile
+  sd07_block("dose KMs", {
+    plots <- need_07(sf, "data_s1_dose_km")
+    for (i in seq_along(plots)) {
+      write_panel_data(write_km_data, plots[[i]], sd07_dir(tag, "dose_response"),
+                       paste0("plot_", i), "Class probability quintile")
+    }
+  })
+
+  # 3E: quintile forest for classes 1, 4, 7, from the HR tables it is drawn from
+  sd07_block("dose forest", write_panel_data(function(tabs, dir, name) {
+    k <- c(1, 4, 7)
+    facets <- paste0("Class ", k, " (", class_nickname(k), ")")
+    write_csv_panel(forest_data(tabs[k], facets, "Quintile", "Class"), dir, name)
+  }, sf$dose_plot_panel_hr, sd07_dir(tag, "dose_response_forest"), "forest"))
+
+  # S3A: one row per mouse, top to bottom, and one column per class, left to
+  # right, in the clustered order heatmap2 draws
+  sd07_block("heatmap", write_panel_data(function(h, dir, name) {
+    m <- h$probs[h$row_order, h$col_order, drop = FALSE]
+    k <- sub("^prob", "", colnames(m))
+    out <- data.frame(seq_len(nrow(m)), m, check.names = FALSE)
+    # each cell is the colour key's quantity, so the class headers name it
+    names(out) <- c("Subject", paste0(class_nickname(k), " (", k, "), probability of class membership"))
+    write_csv_panel(out, dir, name)
+  }, need_07(sf, "data_s1_heatmap2"), sd07_dir(tag, "heatmap"), "heatmap2"))
+
+  # S5B-S5M: classification accuracy. plot_N is strategy-major: interval,
+  # window, cumulative, resampling, each over the outcomes.
+  sd07_block("classification", {
+    plots <- need_07(sf, "data_s1_classification")
+    if (length(plots) %% 4) stop("expected four strategies, found ", length(plots), " plots")
+    per <- length(plots) / 4
+    # The window panels plot each window at its midpoint (06's
+    # plot_boot_accuracy_window, x = average), not its upper bound
+    acc_cols <- list(
+      c("Life Stage", "Accuracy", "95% CI lower", "95% CI upper"),
+      c("Window midpoint age (weeks)", "Accuracy", "Window size", "95% CI lower", "95% CI upper"),
+      c("Upper bound age (weeks)", "Accuracy", "Lower bound (weeks)", "95% CI lower", "95% CI upper"),
+      c("Proportion resampled", "Accuracy", "95% CI lower", "95% CI upper")
+    )
+    for (i in seq_along(plots)) {
+      strategy <- ceiling(i / per)
+      write_panel_data(function(g, dir, name) {
+        out <- errorbar_data(g, acc_cols[[strategy]])
+        if (strategy == 1) out <- life_stage_label(out)
+        if (strategy == 2) out <- window_label(out)
+        write_csv_panel(out, dir, name)
+      }, plots[[i]], sd07_dir(tag, "classification"), paste0("plot_", i))
+    }
+  })
+
+  # 4B (plot_5, complete model 2) and S6B (plot_2, training model 2)
+  sd07_block("combined Cox", sd07_cox(tag, sf, c(2, 5)))
+}
+rm(e07); invisible(gc())
+
+# ---- held-out validation: slam_c1-10_x_slam_c16-18_age_bwfatgluc -------------
+tag <- "slam_c1-10_x_slam_c16-18_age_bwfatgluc"
+e07 <- load_07(tag)
+if (!is.null(e07)) {
+  sf <- e07$save_figtabs
+  sd07_block("held-out KMs", sd07_km_tertile(tag, sf))
+  # S6H (plot_2, training model 2 = all of C1-10)
+  sd07_block("held-out combined Cox", sd07_cox(tag, sf, 2))
+}
+rm(e07); invisible(gc())
+
+# ---- landmark validations (S7A-S7D) -----------------------------------------
+for (tag in c("slam_c1-10_x_slam_c16-c18_landmark45_age_bwfatgluc",
+              "slam_c1-10_x_slam_c16-c18_landmark_age_bwfatgluc")) {
+  e07 <- load_07(tag)
+  if (!is.null(e07)) sd07_block(paste(tag, "KMs"), sd07_km_tertile(tag, e07$save_figtabs))
+  rm(e07); invisible(gc())
 }
 
 message("99_pub_ready_figs: done")
@@ -1356,6 +1919,19 @@ locus_heatmap <- function(mat, title, file, pal, breaks, gap = NULL,
                  units = "in", res = 300, bg = "white")
   grid::grid.newpage(); grid::grid.draw(hm$gtable)
   grDevices::dev.off()
+
+  # Source data: -log10(p) per cell, headed "F, -log(p)" etc. after the colour
+  # key; 5L also gets the asterisks drawn in each cell
+  write_panel_data(function(m, dir, name) {
+    out <- data.frame(Locus = rownames(m), m, check.names = FALSE)
+    names(out)[-1] <- paste0(colnames(m), ", -log(p)")
+    if (cells == "stars") {
+      st <- locus_stars(m)
+      colnames(st) <- paste(colnames(m), "asterisks")
+      out <- cbind(out, st)
+    }
+    write_csv_panel(out, dir, name)
+  }, mat, dirname(file), sub("[.]png$", "", basename(file)))
   invisible(file)
 }
 
