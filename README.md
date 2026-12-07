@@ -81,9 +81,18 @@ Run commands from the repository root and use the checked-in YAML files as templ
 | Apply an existing fit to an external cohort and generate validation reports | [`validate.R`](validate.R) | [SLAM external validation](inputs/validate/slam_c1-c10_x_slam_c16-c18.yaml) |
 | Apply an existing fit and generate class assignments and posterior probabilities | [`predict.R`](predict.R) | [ITP control-to-treatment prediction](inputs/predict/itp_controls_p_treatment.yaml) |
 
+Example to run train.R
 ```sh
 Rscript train.R my_train.yaml
+```
+
+Example to run validate.R
+```sh
 Rscript validate.R my_validate.yaml
+```
+
+Example to run predict.R
+```sh
 Rscript predict.R my_predict.yaml
 ```
 
