@@ -63,7 +63,7 @@ meta_dataset:
     split: .8
 datasets:
 - name: "slam"
-  path: "../00a_clean_itp_geno/output/itp_genotyped_bw_og_F.csv"
+  path: "../00a_clean_itp_geno/output/itp_genotyped_bw_og_f.csv"
   outcome: "bw"
   model:
     fixed: "~ age_wk + age_wk2"
